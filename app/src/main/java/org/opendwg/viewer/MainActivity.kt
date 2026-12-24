@@ -1,4 +1,20 @@
 package org.opendwg.viewer
+import kotlinx.coroutines.delay
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.activity.compose.BackHandler
+import android.provider.OpenableColumns
 
 import android.content.Context
 import android.content.Intent
@@ -37,12 +53,52 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+
+private val RED = Color(0xFFE51937)
+private fun theme(dark: Boolean) = if (dark) darkColorScheme(primary = RED, onPrimary = Color.White,
+    background = Color(0xFF222933), surface = Color(0xFF3B4453), surfaceVariant = Color(0xFF2D3542))
+else lightColorScheme(primary = RED, background = Color(0xFFF2F3F5), surface = Color(0xFFDDE1E7), surfaceVariant = Color.White)
+
+/** AutoCAD colour 7: white on dark, black on light. */
+private fun ink(c: Color, dark: Boolean) = if (!dark && c == Color.White) Color.Black else c
+
+private fun recentDir(context: Context) = File(context.filesDir, "recent").apply { mkdirs() }
+private fun recents(context: Context) = recentDir(context).listFiles()?.sortedByDescending { it.lastModified() } ?: emptyList()
+
+/** Keeps a private copy so recent files reopen without storage permission. */
+private fun addRecent(context: Context, uri: Uri): File {
+    val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "drawing"
+    val file = File(recentDir(context), name.replace('/', '_'))
+    context.contentResolver.openInputStream(uri)!!.use { from -> file.outputStream().use { from.copyTo(it) } }
+    recents(context).drop(10).forEach { it.delete() }
+    return file
+}
+
 class MainActivity : ComponentActivity() {
     private var incoming by mutableStateOf<Uri?>(null)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        incoming = intent?.data
-        setContent { MaterialTheme(colorScheme = darkColorScheme()) { App(incoming) } }
+        if (savedInstanceState == null) incoming = intent?.data
+        val prefs = getSharedPreferences("settings", MODE_PRIVATE)
+        setContent {
+            var mode by remember { mutableStateOf(prefs.getString("theme", "System")!!) }
+            var splash by remember { mutableStateOf(true) }
+            val dark = mode == "Dark" || (mode == "System" && isSystemInDarkTheme())
+            LaunchedEffect(Unit) { delay(900); splash = false }
+            SideEffect {
+                androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !dark && !splash
+                    isAppearanceLightNavigationBars = !dark && !splash
+                }
+            }
+            MaterialTheme(colorScheme = theme(dark)) {
+                if (splash) Column(Modifier.fillMaxSize().background(Color(0xFF222933)), Arrangement.Center, Alignment.CenterHorizontally) {
+                    Image(painterResource(R.drawable.ic_launcher), null, Modifier.size(120.dp))
+                    Text("DWG Viewer", Modifier.padding(16.dp), Color.White, style = MaterialTheme.typography.headlineSmall)
+                } else App(incoming, { incoming = null }, dark, mode) { mode = it; prefs.edit().putString("theme", it).apply() }
+            }
+        }
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -51,9 +107,7 @@ class MainActivity : ComponentActivity() {
 }
 
 /** Loads DXF directly; DWG is first converted with the bundled LibreDWG tool. */
-private fun load(context: Context, uri: Uri): Drawing {
-    val input = File(context.cacheDir, "input")
-    context.contentResolver.openInputStream(uri)!!.use { from -> input.outputStream().use { from.copyTo(it) } }
+private fun load(context: Context, input: File): Drawing {
     val head = ByteArray(4)
     input.inputStream().use { it.read(head) }
     if (!String(head).startsWith("AC1")) return input.bufferedReader().use(::parseDxf)
@@ -68,12 +122,13 @@ private fun load(context: Context, uri: Uri): Drawing {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun App(incoming: Uri?) {
+fun App(incoming: Uri?, consumed: () -> Unit, dark: Boolean, mode: String, setMode: (String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val drawer = rememberDrawerState(DrawerValue.Closed)
+    var screen by remember { mutableStateOf("Home") }
+    var title by remember { mutableStateOf("") }
     var drawing by remember { mutableStateOf<Drawing?>(null) }
-    var message by remember { mutableStateOf("Open a DWG or DXF file to start") }
+    var message by remember { mutableStateOf("") }
     var size by remember { mutableStateOf(IntSize.Zero) }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
@@ -86,21 +141,23 @@ fun App(incoming: Uri?) {
         offset = Offset(size.width / 2f, size.height / 2f) - b.center * s
     }
 
-    fun open(uri: Uri) {
+
+    fun open(source: () -> File) {
+        screen = "View"; drawing = null; title = ""; message = "Loading…"
         scope.launch {
-            message = "Loading…"
-            drawing = null
-            val result = withContext(Dispatchers.IO) { runCatching { load(context, uri) } }
-            result.onSuccess { d ->
-                drawing = d
+            val result = withContext(Dispatchers.IO) { runCatching { source().let { it.setLastModified(System.currentTimeMillis()); it.name to load(context, it) } } }
+            result.onSuccess { (name, d) ->
+                title = name; drawing = d
                 val missing = d.skipped.entries.sortedByDescending { it.value }.take(4).joinToString { "${it.key} ${it.value}" }
                 message = "${d.count} elements" + if (missing.isEmpty()) "" else " · not supported: $missing"
                 fit()
             }.onFailure { message = "Couldn’t open this file: ${it.message}" }
         }
     }
-    LaunchedEffect(incoming) { incoming?.let { open(it) } }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(::open) }
+    LaunchedEffect(incoming) { incoming?.let { uri -> consumed(); open { addRecent(context, uri) } } }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) open { addRecent(context, uri) }
+    }
     val paths = remember(drawing) {
         drawing?.shapes?.groupBy { it.color }?.map { (color, list) ->
             val path = Path()
@@ -113,39 +170,31 @@ fun App(incoming: Uri?) {
     }
     val paint = remember { Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 100f } }
 
-    ModalNavigationDrawer(
-        drawerState = drawer,
-        gesturesEnabled = drawer.isOpen,
-        drawerContent = {
-            ModalDrawerSheet {
-                Column(Modifier.padding(24.dp)) {
-                    Text("What’s new", style = MaterialTheme.typography.titleLarge)
-                    Spacer(Modifier.height(16.dp))
-                    Text("v0.2", style = MaterialTheme.typography.titleMedium)
-                    Text("• Opens DWG files (converted on the phone with LibreDWG)\n• Open with: open drawings from your file manager\n• Colors by layer and element, hidden layers respected\n• Blocks, text, dimensions, polylines with curves, splines, ellipses, solids, leaders, points\n• Status bar lists what is still unsupported")
-                    Spacer(Modifier.height(16.dp))
-                    Text("v0.1", style = MaterialTheme.typography.titleMedium)
-                    Text("• Open ASCII DXF files\n• Lines, circles, arcs, straight polylines\n• Pan, pinch to zoom, fit to screen\n• Works offline")
-                }
+    BackHandler(screen != "Home") { screen = "Home" }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(when (screen) { "View" -> title; "Home" -> "DWG Viewer"; else -> screen }, maxLines = 1) },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
+                navigationIcon = { if (screen != "Home") IconButton({ screen = "Home" }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
+                actions = { if (screen == "View") TextButton({ fit() }) { Text("Fit") } }
+            )
+        },
+        bottomBar = {
+            if (screen == "View") Text(message, Modifier.navigationBarsPadding().padding(12.dp))
+            else NavigationBar {
+                NavigationBarItem(screen == "Home", { screen = "Home" }, { Icon(Icons.Default.Home, null) }, label = { Text("Home") })
+                NavigationBarItem(false, { picker.launch(arrayOf("*/*")) }, { Icon(Icons.Default.Add, null) }, label = { Text("Files") })
+                NavigationBarItem(screen == "Settings", { screen = "Settings" }, { Icon(Icons.Default.Settings, null) }, label = { Text("Settings") })
             }
         }
-    ) {
-        Scaffold(
-            topBar = {
-                TopAppBar(
-                    title = { Text("DWG Viewer") },
-                    navigationIcon = { TextButton({ scope.launch { drawer.open() } }) { Text("☰") } },
-                    actions = {
-                        TextButton({ fit() }) { Text("Fit") }
-                        TextButton({ picker.launch(arrayOf("*/*")) }) { Text("Open") }
-                    }
-                )
-            },
-            bottomBar = { Text(message, Modifier.navigationBarsPadding().padding(12.dp)) }
-        ) { pad ->
-            Box(Modifier.padding(pad).fillMaxSize(), Alignment.Center) {
+    ) { pad ->
+        Box(Modifier.padding(pad).fillMaxSize()) {
+            when (screen) {
+                "View" -> {
                 Canvas(
-                    Modifier.fillMaxSize().clipToBounds().background(Color.Black)
+                    Modifier.fillMaxSize().clipToBounds().background(if (dark) Color(0xFF212830) else Color.White)
                         .onSizeChanged { size = it; fit() }
                         .pointerInput(Unit) {
                             detectTransformGestures { center, pan, zoom, _ ->
@@ -159,13 +208,13 @@ fun App(incoming: Uri?) {
                             translate(offset.x, offset.y)
                             scale(scale, scale, Offset.Zero)
                         }) { paths.forEach { (color, path) ->
-                                drawPath(path, color, style = Stroke(width = 0f, cap = StrokeCap.Square))
+                                drawPath(path, ink(color, dark), style = Stroke(width = 0f, cap = StrokeCap.Square))
                             }
                             drawIntoCanvas { canvas ->
                                 val c = canvas.nativeCanvas
                                 for (t in d.labels) {
                                     if (t.height * scale < 3f) continue
-                                    paint.color = t.color
+                                    paint.color = ink(Color(t.color), dark).toArgb()
                                     paint.textAlign = arrayOf(Paint.Align.LEFT, Paint.Align.CENTER, Paint.Align.RIGHT)[t.alignX]
                                     val lines = t.text.split("\n")
                                     val k = t.height * 1.35f / 100f
@@ -174,6 +223,35 @@ fun App(incoming: Uri?) {
                                     var y = when (t.alignY) { 2 -> 75f; 1 -> 75f - block / 2; else -> 75f - block }
                                     for (l in lines) { c.drawText(l, 0f, y, paint); y += 130f }
                                     c.restore()
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+                "Settings" -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), Arrangement.spacedBy(10.dp)) {
+                    Text("Theme", style = MaterialTheme.typography.titleMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("System", "Light", "Dark").forEach { FilterChip(mode == it, { setMode(it) }, { Text(it) }) }
+                    }
+                    HorizontalDivider()
+                    Text("About", style = MaterialTheme.typography.titleMedium)
+                    Text("DWG Viewer 0.3\nFree, open-source (GPL-3.0) CAD viewer. DWG conversion by LibreDWG. Files stay on your phone.")
+                    Text("What’s new", style = MaterialTheme.typography.titleMedium)
+                    Text("v0.3\n• New logo and splash screen\n• Home screen with recent files and Files button\n• Settings with About and changelog\n• Dark, light and system themes\n• CAD-style colors\n• Updates install over the app from now on")
+                    Text("v0.2\n• DWG files and Open with\n• Colors, blocks, text, dimensions, curves")
+                    Text("v0.1\n• DXF viewing with pan, zoom and fit")
+                }
+                else -> {
+                    val files = recents(context)
+                    LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item { Text("Recent files", style = MaterialTheme.typography.titleLarge) }
+                        if (files.isEmpty()) item { Text("No drawings yet. Tap Files to open a DWG or DXF.") }
+                        items(files) { f ->
+                            Surface(Modifier.fillMaxWidth().clickable { open { f } }, RoundedCornerShape(6.dp), MaterialTheme.colorScheme.surfaceVariant) {
+                                Column(Modifier.padding(14.dp)) {
+                                    Text(f.name, maxLines = 1)
+                                    Text("${f.extension.uppercase()} · ${maxOf(1, f.length() / 1024)} KB", style = MaterialTheme.typography.bodySmall)
                                 }
                             }
                         }
