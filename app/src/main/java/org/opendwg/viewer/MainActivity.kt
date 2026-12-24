@@ -39,6 +39,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -94,7 +95,7 @@ class MainActivity : ComponentActivity() {
             }
             MaterialTheme(colorScheme = theme(dark)) {
                 if (splash) Column(Modifier.fillMaxSize().background(Color(0xFF222933)), Arrangement.Center, Alignment.CenterHorizontally) {
-                    Image(painterResource(R.drawable.ic_launcher), null, Modifier.size(120.dp))
+                    Image(painterResource(R.drawable.ic_fg), null, Modifier.size(120.dp).clip(RoundedCornerShape(26.dp)).background(RED))
                     Text("DWG Viewer", Modifier.padding(16.dp), Color.White, style = MaterialTheme.typography.headlineSmall)
                 } else App(incoming, { incoming = null }, dark, mode) { mode = it; prefs.edit().putString("theme", it).apply() }
             }
