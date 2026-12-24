@@ -2,6 +2,8 @@ name: Build APK
 on: [push, pull_request, workflow_dispatch]
 jobs:
   build:
+    env:
+      LIBREDWG_URL: https://github.com/LibreDWG/libredwg/releases/download/0.15/libredwg-0.15.tar.xz
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -9,7 +11,36 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: "8.9" }
+      - name: Build LibreDWG converter
+        run: |
+          curl -sfL "$LIBREDWG_URL" | tar xJ
+          cd libredwg-*/
+          TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          for pair in arm64-v8a:aarch64-linux-android:aarch64-linux-android24 armeabi-v7a:arm-linux-androideabi:armv7a-linux-androideabi24; do
+            IFS=: read abi host target <<< "$pair"
+            mkdir build-$abi && cd build-$abi
+            ../configure --host=$host CC=$TC/$target-clang AR=$TC/llvm-ar RANLIB=$TC/llvm-ranlib STRIP=$TC/llvm-strip \
+              --disable-shared --disable-bindings --disable-python
+            make -j4 -C src
+            make -C programs dwg2dxf
+            out=$GITHUB_WORKSPACE/app/src/main/jniLibs/$abi
+            mkdir -p $out && cp programs/dwg2dxf $out/libdwg2dxf.so
+            $TC/llvm-strip $out/libdwg2dxf.so
+            cd ..
+          done
+      - name: Restore signing key
+        env:
+          KEY: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEY" ]; then
+            echo "$KEY" | base64 -d > "$RUNNER_TEMP/key.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/key.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::No signing key, this APK will not update an installed one"
+          fi
       - run: gradle assembleDebug
-      - run: cp app/build/outputs/apk/debug/app-debug.apk dwgviewer-v0.1.apk
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      - run: cp app/build/outputs/apk/debug/app-debug.apk dwgviewer-v0.3.apk
       - uses: actions/upload-artifact@v4
-        with: { name: dwgviewer-v0.1, path: dwgviewer-v0.1.apk }
+        with: { name: dwgviewer-v0.3, path: dwgviewer-v0.3.apk }
